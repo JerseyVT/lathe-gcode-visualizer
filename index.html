@@ -3,16 +3,16 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Lathe G-code Visualizer</title>
-  <link rel="stylesheet" href="style.css?v=student-rules-1" />
+  <title>LatheLab · AI-enhanced CNC learning</title>
+  <link rel="stylesheet" href="style.css?v=hci-2" />
 </head>
 <body>
   <header>
     <div>
-      <h1>Lathe G-code Visualizer</h1>
-      <p class="subtitle">Haas / Fanuc-style turning backplotter · X vertical · Z horizontal</p>
+      <h1>LatheLab <span class="edition">HCI edition</span></h1>
+      <p class="subtitle">TSM 2400 · Haas-style turning backplotter · X vertical · Z horizontal</p>
     </div>
-    <div class="status-pill" id="parseStatus">Ready</div>
+    <div class="header-actions"><button id="tutorToggle" aria-expanded="true" aria-controls="tutorPanel">Hide tutor</button><div class="status-pill" id="parseStatus">Ready</div></div>
   </header>
 
   <main class="layout">
@@ -28,12 +28,15 @@
       <div class="editor-wrap">
         <div id="lineNumbers" class="line-numbers"></div>
         <div id="editorHighlightLayer" class="editor-highlight-layer" aria-hidden="true">
+          <div id="diagnosticLayer" class="diagnostic-layer"></div>
+          <div id="inspectionHighlight" class="inspection-highlight hidden"></div>
           <div id="activeLineHighlight" class="active-line-highlight hidden"></div>
         </div>
         <textarea id="gcodeInput" wrap="off" spellcheck="false" aria-label="G-code editor"></textarea>
       </div>
       <div class="editor-footer">
         <span id="lineCount">0 lines</span>
+        <span class="editor-legend"><span class="legend-error">× Error</span> · <span class="legend-warning">! Warning</span> · <span class="legend-note">i Note</span></span>
         <span id="unsupportedSummary">No unsupported motion codes detected</span>
       </div>
     </section>
@@ -95,16 +98,58 @@
           <div><label class="label" for="stockLength">Stock stick out (in)</label><input id="stockLength" type="number" min="0.001" max="10000" step="any" value="4" required /></div>
         </div>
 
+        <div id="playbackStop" class="playback-stop" role="status" hidden><span id="stopMessage"></span><button id="inspectStop">Inspect blocking line</button></div>
         <div id="warningBox" class="warning-box hidden"></div>
       </div>
     </section>
+    <aside class="panel tutor-panel" id="tutorPanel" aria-labelledby="tutorTitle">
+      <div class="panel-title-row tutor-heading"><div><div class="eyebrow">LEARNING ASSISTANT</div><h2 id="tutorTitle">Lathe tutor</h2></div><span id="engineBadge" class="engine-badge">Rule-based</span></div>
+      <div class="tutor-content">
+        <p class="tutor-intro">Understand your code, not just the toolpath. The tutor never edits your program or operates a machine.</p>
+        <div class="tutor-settings">
+          <label for="skillLevel">Explanation level<select id="skillLevel"><option value="beginner">Beginner</option><option value="intermediate">Intermediate</option><option value="advanced">Advanced</option></select></label>
+          <label for="learningMode">Learning style<select id="learningMode"><option value="explain">Explain</option><option value="hint">Hints first</option></select></label>
+        </div>
+        <div class="tabs" role="group" aria-label="Tutor sections"><button data-tab="explain" aria-pressed="true">Explain</button><button data-tab="review" aria-pressed="false">Review <span id="checkCount" class="count">0</span></button><button data-tab="practice" aria-pressed="false">Practice</button><button data-tab="chat" aria-pressed="false">Ask AI</button></div>
+        <section id="tab-explain" class="tutor-tab">
+          <div class="line-controls"><label for="focusLine">Inspect source line</label><input id="focusLine" type="number" min="1" value="1"><button id="inspectLine">Inspect</button></div>
+          <label class="check-label"><input type="checkbox" id="followPlayback" checked> Follow simulator playback</label>
+          <div class="learning-card"><div class="eyebrow" id="contextLabel">PREVIEW CONTEXT</div><pre id="contextCode"></pre><div id="explanation"></div><button id="revealAnswer" hidden>Reveal explanation</button><div id="contextState" class="context-state"></div></div>
+          <div class="feedback-row"><span>Was this helpful?</span><button id="helpYes" aria-pressed="false">Yes</button><button id="helpNo" aria-pressed="false">Not yet</button></div><div class="small-note" id="feedbackNote" role="status"></div>
+        </section>
+        <section id="tab-review" class="tutor-tab" hidden>
+          <div class="section-heading"><h3>Program review</h3><button id="reviewRefresh">Refresh</button></div>
+          <p class="small-note">Full source review uses deterministic parser checks, not the language model. After a blocked line, checks use recovered state and may depend on earlier corrections. No findings does not mean safe to machine.</p>
+          <div id="reviewSummary" class="review-summary"></div><div id="diagnosticList"></div>
+          <button id="loadErrorDemo" class="wide">Load a multiple-error example</button>
+        </section>
+        <section id="tab-practice" class="tutor-tab" hidden>
+          <div class="section-heading"><h3>Practice from your code</h3><span id="quizScore" class="small-note">0 / 0 correct</span></div>
+          <p class="small-note">Questions are selected from commands in your current source. Try a question before revealing the answer.</p>
+          <div id="quizCard" class="learning-card"><div id="quizQuestion"></div><div id="quizOptions"></div><div id="quizFeedback" role="status"></div></div>
+          <div class="button-row"><button id="newQuiz">Next question</button><button id="resetQuiz">Reset score</button></div>
+        </section>
+        <section id="tab-chat" class="tutor-tab" hidden>
+          <h3>Ask the manufacturing tutor</h3><p class="small-note">Default: offline, rule-based answers. Enable the on-device model for genuine generative responses. No API key required.</p>
+          <div id="aiStatus" class="ai-status" role="status">Checking browser AI support…</div>
+          <div class="button-row"><button id="enableAI">Enable browser AI</button><button id="disableAI" hidden>Use offline tutor</button></div>
+          <div class="prompt-suggestions"><button data-question="Explain this line">Explain this line</button><button data-question="Why was my program flagged?">Why was it flagged?</button><button data-question="What is the difference between G00 and G01?">G00 vs G01</button></div>
+          <div id="chatLog" class="chat-log" role="log" aria-label="Tutor conversation"><div class="chat-message tutor-message"><strong>Offline tutor</strong><p>Ask about a command, a parser warning or the selected line. I will explain the concepts without editing your code.</p></div></div>
+          <form id="chatForm"><label class="sr-only" for="chatInput">Your question</label><textarea id="chatInput" maxlength="600" rows="3" placeholder="Ask a G-code question…" required></textarea><div class="button-row"><button type="submit" id="sendChat" class="primary-button">Ask tutor</button><button type="button" id="cancelChat" hidden>Cancel</button><button type="button" id="clearChat">Clear chat</button></div></form>
+        </section>
+        <details class="about-tutor"><summary>How this tutor works &amp; limitations</summary><p>Rule-based explanations use command definitions and the existing parser. The optional browser language model generates text using selected source lines, parser findings and your question. Model output can be wrong and is labeled separately. Neither system certifies a program, models full machine geometry, or substitutes for instructor review. The application does not send code to a remote AI server, store chat history, or collect feedback remotely.</p></details>
+        <div class="safety-note"><strong>Educational preview only.</strong> Verify stock, offsets, tool geometry, control settings and actual machine clearance with your instructor. Never treat tutor output as approval to run a machine.</div>
+      </div>
+    </aside>
   </main>
 
   <footer>
     Educational toolpath preview only. Verify programs on the actual control / graphics mode before machining.
   </footer>
 
-  <script src="parser.js?v=student-rules-1"></script>
-  <script src="app.js?v=student-rules-1"></script>
+  <script src="parser.js?v=hci-review-2"></script>
+  <script src="app.js?v=hci-2"></script>
+  <script src="tutor-core.js?v=hci-2"></script>
+  <script src="tutor.js?v=hci-2"></script>
 </body>
 </html>

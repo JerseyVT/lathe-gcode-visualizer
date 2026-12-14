@@ -56,13 +56,16 @@
     let s={...home,motion:'G0',units,feed:null,feedMode:'G99',spindle:null,speedMode:'G97',
       spindleOn:false,spindleDirection:null,spindleLimit:null,tool:null,plane:'G18',workOffset:'G54'};
     const initialState={...s};
-    let halted=false,ended=false,cutSeen=false;
+    let halted=false,ended=false,cutSeen=false,stopLine=null;
+    const review=options.review===true;
+    const markHalt=idx=>{halted=true;if(stopLine===null)stopLine=idx+1;};
     let firstG01Seen=false,programNumberSeen=false,executableSeen=false;
     const seenG=new Set(), warned=new Set();
     const warn=(lineIndex,severity,message,key)=> {
+      if(review && ['integer-coordinate','integer-feed'].includes(key))key+=`-${lineIndex}`;
       if(key && warned.has(key)) return;
       if(key) warned.add(key);
-      diagnostics.push({lineNumber:lineIndex+1,severity,message});
+      diagnostics.push({lineNumber:lineIndex+1,severity,message,...(review && ((stopLine!==null && lineIndex+1>stopLine)||ended)?{reviewOnly:true}:{})});
     };
     const unsupportedCycles=new Set([32,70,71,72,73,74,75,76,81,82,83,84,85,86,87,88,89,90,92,94,95]);
     function addMove(end, type, idx, raw, extra={}) {
@@ -74,6 +77,7 @@
     for(let idx=0;idx<lines.length;idx++) {
       const raw=lines[idx],clean=stripComments(raw).toUpperCase().trim();
       if(!clean || clean==='%') { states.push({...s,lineIndex:idx,raw});continue; }
+      const before={...s};
       const words=parseWords(raw), codes=words.filter(w=>w.letter==='G').map(w=>w.value);
       const mCodes=words.filter(w=>w.letter==='M').map(w=>w.value);
       let invalid=false;
@@ -87,8 +91,9 @@
         else programNumberSeen=true;
       }
       if(words.some(w=>!['O','N'].includes(w.letter))) executableSeen=true;
-      if(ended || halted) {
-        if(invalid) halted=true;
+      if(ended && review && words.some(w=>!['N','O'].includes(w.letter))) warn(idx,'warning','Block after program end is not executed.','after-end');
+      if(!review && (ended || halted)) {
+        if(invalid) markHalt(idx);
         if(ended && words.some(w=>!['N','O'].includes(w.letter))) warn(idx,'warning','Block after program end is not executed.','after-end');
         states.push({...s,lineIndex:idx,raw});continue;
       }
@@ -147,7 +152,7 @@
       if(arcWords && (codes.some(g=>[4,28,50].includes(g)) || !['G2','G3'].includes(effectiveMotion))) fail('Arc or corner-rounding words require a supported G02/G03 arc.');
       if('R' in map && !hasAxis && !('I' in map||'K' in map)) fail('An R arc needs an endpoint; use I/K for a full circle.');
       if(codes.includes(28) && motionCodes.length) fail('Combine G28 with axis addresses only; explicit motion in this block is not supported.');
-      if(invalid) { halted=true;states.push({...s,lineIndex:idx,raw});continue; }
+      if(invalid) { markHalt(idx);if(review && codes.includes(1))firstG01Seen=true;states.push({...s,lineIndex:idx,raw});continue; }
       if(codes.includes(1)) firstG01Seen=true;
       if(codes.includes(20)) s.units='inch';
       if(codes.includes(21)) s.units='mm';
@@ -184,7 +189,7 @@
         }
         warn(idx,'note',"Preview home may differ from your machine's home position.",'preview-home');
       } else if(hasAxis || (['G2','G3'].includes(s.motion) && ('I' in map||'K' in map))) {
-        if(!s.motion) { fail('Axis addresses have no active motion after G80.');halted=true;states.push({...s,lineIndex:idx,raw});continue; }
+        if(!s.motion) { fail('Axis addresses have no active motion after G80.');markHalt(idx);if(review)s=before;states.push({...s,lineIndex:idx,raw});continue; }
         let points=null;
         if(['G2','G3'].includes(s.motion)) {
           const start={x:s.x/2,z:s.z},end={x:target.x/2,z:target.z},cw=s.motion==='G2';
@@ -197,12 +202,12 @@
             else sweep=sweepFrom(center,start,end,cw);
           } else if('R' in map) { center=arcCenterFromR(start.x,start.z,end.x,end.z,map.R*unit,cw);if(center) sweep=center.sweep;else fail('Arc R cannot connect the endpoints; check diameter X and radius R.'); }
           else fail('G02/G03 arc needs R or I/K.');
-          if(invalid) { halted=true;states.push({...s,lineIndex:idx,raw});continue; }
+          if(invalid) { markHalt(idx);if(review)s=before;states.push({...s,lineIndex:idx,raw});continue; }
           const radius=Math.hypot(start.x-center.x,start.z-center.z),a0=Math.atan2(start.x-center.x,start.z-center.z);
           const n=Math.max(16,Math.ceil(Math.abs(sweep)/(Math.PI/90)));
           points=Array.from({length:n+1},(_,i)=>({x:2*(center.x+radius*Math.sin(a0+sweep*i/n)),z:center.z+radius*Math.cos(a0+sweep*i/n)}));
           points[0]={x:s.x,z:s.z};points[n]={...target};
-        } else if(['I','K','R'].some(k=>k in map)) {fail('I/K/R on a linear move is not supported (chamfer/corner rounding is not expanded).');halted=true;states.push({...s,lineIndex:idx,raw});continue;}
+        } else if(['I','K','R'].some(k=>k in map)) {fail('I/K/R on a linear move is not supported (chamfer/corner rounding is not expanded).');markHalt(idx);if(review)s=before;states.push({...s,lineIndex:idx,raw});continue;}
         if(![0,1,2,3].some(g=>seenG.has(g))) warn(idx,'warning','Axis motion before an explicit G00/G01/G02/G03; the preview assumes G00.','motion-default');
         const move=addMove(target,s.motion,idx,raw,{points});blockMoves.push(move);
         if(move.type!=='G0') {
@@ -236,13 +241,23 @@
       if(words.some(w=>!['O','N'].includes(w.letter))) steps.push({lineIndex:idx,lineNumber:idx+1,raw,state,moves:blockMoves,pause:mCodes.includes(0)||mCodes.includes(1)});
     }
     if(cutSeen) {
-      if(!ended&&!halted) warn(lines.length-1,'warning','No M30/M02 program end found.');
+      if(!ended&&(!halted||review)) warn(lines.length-1,'warning','No M30/M02 program end found.');
     }
     diagnostics.sort((a,b)=>a.lineNumber-b.lineNumber);
     const warnings=diagnostics.map(d=>`Line ${d.lineNumber} · ${d.severity==='error'?'Error':d.severity==='note'?'Note':'Check'}: ${d.message}`);
-    return {lines,moves,steps,states,warnings,diagnostics,initialState,units,halted,ended};
+    return {lines,moves,steps,states,warnings,diagnostics,initialState,units,halted,ended,stopLine};
   }
-  const api={parseProgram,parseWords,stripComments,programUnits,homePosition,arcCenterFromR};
+  // Strict playback and recovery review are intentionally separate. Recovery skips
+  // invalid blocks and checks later source against the last recoverable modal state.
+  function reviewProgram(text,options={},strict=parseProgram(text,options)) {
+    const scan=parseProgram(text,{...options,review:true});
+    const merged=new Map();
+    const key=d=>JSON.stringify([d.lineNumber,d.severity,d.message]);
+    for(const d of strict.diagnostics)merged.set(key(d),{...d,reviewOnly:false});
+    for(const d of scan.diagnostics)if(!merged.has(key(d)))merged.set(key(d),{...d,reviewOnly:!!d.reviewOnly});
+    return {stopLine:strict.stopLine,diagnostics:[...merged.values()].sort((a,b)=>a.lineNumber-b.lineNumber||({error:0,warning:1,note:2}[a.severity]-{error:0,warning:1,note:2}[b.severity]))};
+  }
+  const api={parseProgram,reviewProgram,parseWords,stripComments,programUnits,homePosition,arcCenterFromR};
   if(typeof module!=='undefined'&&module.exports) module.exports=api;
   else root.LatheParser=api;
 })(typeof globalThis!=='undefined'?globalThis:this);

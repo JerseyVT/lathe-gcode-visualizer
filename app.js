@@ -1,12 +1,12 @@
 const $ = id => document.getElementById(id);
 const {parseProgram, homePosition} = LatheParser;
 const input = $('gcodeInput'), lineNumbers = $('lineNumbers');
-const editorHighlightLayer = $('editorHighlightLayer'), activeLineHighlight = $('activeLineHighlight');
+const editorHighlightLayer = $('editorHighlightLayer'), activeLineHighlight = $('activeLineHighlight'), diagnosticLayer=$('diagnosticLayer'), inspectionHighlight=$('inspectionHighlight');
 const plot = $('plot'), world = $('world'), stockLayer = $('stockLayer'), axesLayer = $('axes');
 const futureLayer = $('futurePath'), completedLayer = $('completedPath'), currentLayer = $('currentPath');
 const toolLayer = $('toolLayer'), scrubber = $('scrubber');
 let stock = {diameter:1.58, length:4};
-let parsed, currentStep = 0, playing = false, playTimer = null;
+let parsed, review, inspectedLine=null, currentStep = 0, playing = false, playTimer = null;
 let view = {scale:1,tx:500,ty:325}, drag = null, debounce, editorDirty = false, parsedText = '';
 
 const sample = `%
@@ -113,42 +113,51 @@ function updateReadout(scroll=false) {
     input.scrollTop=Math.max(0,(s.lineIndex-8)*lineHeight);lineNumbers.scrollTop=input.scrollTop;
   }
   updateEditorHighlight();
+  window.dispatchEvent(new Event('lathe:updated'));
 }
 function updateEditorHighlight() {
-  const active = currentStep > 0 && !editorDirty;
-  activeLineHighlight.classList.toggle('hidden', !active);
-  if (!active) { activeLineHighlight.setAttribute('data-line', ''); return; }
-  const style = getComputedStyle(input);
-  const lineHeight = parseFloat(style.lineHeight) || 20;
-  const paddingTop = parseFloat(style.paddingTop) || 10;
-  const top = (input.offsetTop || 0) + (input.clientTop || 0) + paddingTop
-    + currentState().lineIndex * lineHeight - input.scrollTop;
-  activeLineHighlight.setAttribute('style', `transform: translateY(${top}px); height: ${lineHeight}px;`);
-  activeLineHighlight.setAttribute('data-line', currentState().lineIndex + 1);
-  // Keep the band inside the text viewport, away from native scrollbars.
-  if (input.clientHeight > 0) {
-    const right = Math.max(0, input.offsetWidth - input.clientWidth);
-    editorHighlightLayer.setAttribute('style', `right: ${right}px; height: ${(input.offsetTop || 0) + input.clientHeight}px;`);
-  }
+  const style=getComputedStyle(input), lineHeight=parseFloat(style.lineHeight)||20, paddingTop=parseFloat(style.paddingTop)||10;
+  const top=line=>(input.offsetTop||0)+(input.clientTop||0)+paddingTop+(line-1)*lineHeight-input.scrollTop;
+  const position=(el,line)=>{el.classList.toggle('hidden',!line||editorDirty);el.dataset.line=line&&!editorDirty?line:'';if(line)el.style.cssText=`transform:translateY(${top(line)}px);height:${lineHeight}px;`;};
+  position(activeLineHighlight,currentStep?currentState().lineNumber:null);
+  position(inspectionHighlight,inspectedLine);
+  const right=Math.max(0,input.offsetWidth-input.clientWidth);
+  editorHighlightLayer.style.cssText=`right:${right}px;height:${(input.offsetTop||0)+input.clientHeight}px;`;
+  diagnosticLayer.style.transform=`translateY(${(input.offsetTop||0)+(input.clientTop||0)+paddingTop-input.scrollTop}px)`;
+  diagnosticLayer.hidden=editorDirty;
 }
 function updateLineNumbers() {
-  const count=input.value.split(/\r?\n/).length;
-  lineNumbers.textContent=Array.from({length:count},(_,i)=>i+1).join('\n');$('lineCount').textContent=`${count} line${count===1?'':'s'}`;
+  const count=input.value.split(/\r?\n/).length, byLine=new Map(),rank={error:3,warning:2,note:1};
+  if(!editorDirty)for(const d of review?.diagnostics||[]){const ds=byLine.get(d.lineNumber)||[];ds.push(d);byLine.set(d.lineNumber,ds);}
+  const gutter=document.createDocumentFragment(),bands=document.createDocumentFragment();
+  const h=parseFloat(getComputedStyle(input).lineHeight)||20;
+  for(let n=1;n<=count;n++){
+    const row=document.createElement('div');row.className='line-number';row.textContent=n;row.dataset.line=n;
+    const ds=byLine.get(n);if(ds?.length){const sev=ds.reduce((a,d)=>rank[d.severity]>rank[a]?d.severity:a,ds[0].severity);row.classList.add('marked',sev);row.title=ds.map(d=>`${d.severity.toUpperCase()}: ${d.message}`).join('\n');
+      const button=document.createElement('button');button.type='button';button.className='gutter-marker';button.textContent=sev==='error'?'×':sev==='warning'?'!':'i';button.setAttribute('aria-label',`Inspect ${sev} on line ${n}`);button.title=row.title;button.onclick=()=>window.dispatchEvent(new CustomEvent('lathe:inspect',{detail:n}));row.prepend(button);
+      const band=document.createElement('div');band.className=`diagnostic-band ${sev}`;band.dataset.line=n;band.style.cssText=`top:${(n-1)*h}px;height:${h}px;`;bands.append(band);
+    }gutter.append(row);
+  }
+  lineNumbers.replaceChildren(gutter);lineNumbers.scrollTop=input.scrollTop;diagnosticLayer.replaceChildren(bands);$('lineCount').textContent=`${count} line${count===1?'':'s'}`;
 }
 function updateWarnings() {
-  const box=$('warningBox'),errors=parsed.diagnostics.filter(d=>d.severity==='error').length,checks=parsed.diagnostics.filter(d=>d.severity==='warning').length;
-  box.textContent=parsed.warnings.join('\n');box.classList.toggle('hidden',!parsed.warnings.length);
-  $('unsupportedSummary').textContent=errors?`${errors} error${errors===1?'':'s'}${checks?` · ${checks} checks`:''}`:checks?`${checks} check${checks===1?'':'s'}`:'No unsupported motion codes detected';
-  $('parseStatus').textContent=parsed.halted?'Preview stopped at unsupported/invalid block':errors?'Parsed with errors':checks?'Parsed with checks':'Parsed';
+  const ds=review.diagnostics,errors=ds.filter(d=>d.severity==='error').length,checks=ds.filter(d=>d.severity==='warning').length;
+  const box=$('warningBox');box.textContent=ds.map(d=>`Line ${d.lineNumber} · ${d.severity==='error'?'Error':d.severity==='note'?'Note':'Check'}${d.reviewOnly?' (review only)':''}: ${d.message}`).join('\n');box.classList.toggle('hidden',!ds.length);
+  $('unsupportedSummary').textContent=errors||checks?`${errors} errors · ${checks} warnings`:'No errors or warnings';
+  $('parseStatus').textContent=parsed.halted?`Preview stops at line ${parsed.stopLine}`:errors?'Parsed with errors':checks?'Parsed with checks':'Parsed';
+  const stopBox=$('playbackStop');stopBox.hidden=!parsed.halted;
+  if(parsed.halted){const issue=ds.find(d=>d.lineNumber===parsed.stopLine&&d.severity==='error');$('stopMessage').textContent=`Preview blocked at source line ${parsed.stopLine}. ${issue?.message||'Unsupported or invalid block.'} Full review continues below this line.`;}
 }
 function reparse(fit=false,reset=true) {
   stop();clearTimeout(debounce);debounce=null;editorDirty=false;parsedText=input.value;
-  parsed=parseProgram(input.value,{stockDiameter:stock.diameter,stockLength:stock.length});
+  const options={stockDiameter:stock.diameter,stockLength:stock.length};
+  parsed=parseProgram(input.value,options);review=LatheParser.reviewProgram(input.value,options,parsed);
+  if(reset)inspectedLine=null;
   currentStep=reset?0:Math.min(currentStep,parsed.steps.length);updateLineNumbers();updateWarnings();redraw();if(fit)fitView();
 }
 function stop() {playing=false;$('playBtn').textContent='▶ Play';if(playTimer!==null)clearInterval(playTimer);playTimer=null;}
 function flushEditor() {if(editorDirty || input.value!==parsedText)reparse(false);}
-function seek(step) {flushEditor();stop();currentStep=Math.max(0,Math.min(parsed.steps.length,step));redraw(true);}
+function seek(step) {flushEditor();stop();inspectedLine=null;currentStep=Math.max(0,Math.min(parsed.steps.length,step));redraw(true);}
 for(const [id,key] of [['stockDiameter','diameter'],['stockLength','length']]) {
   $(id).addEventListener('input',()=>{
     if(!$(id).checkValidity()||!Number.isFinite(Number($(id).value)))return;
@@ -173,12 +182,13 @@ function zoomAt(factor,p={x:500,y:325}) {
   view.scale=clampScale(view.scale*factor);view.tx=p.x-wx*view.scale;view.ty=p.y-wy*view.scale;applyView();
 }
 $('zoomInBtn').onclick=()=>zoomAt(1.2);$('zoomOutBtn').onclick=()=>zoomAt(1/1.2);
-$('prevBtn').onclick=()=>{flushEditor();seek(currentStep-1);};$('nextBtn').onclick=()=>{flushEditor();seek(currentStep+1);};$('stopBtn').onclick=()=>seek(0);
+$('prevBtn').onclick=()=>{flushEditor();seek(currentStep-1);};$('nextBtn').onclick=()=>{flushEditor();if(parsed.halted&&currentStep===parsed.steps.length){$('inspectStop').click();return;}seek(currentStep+1);};$('stopBtn').onclick=()=>seek(0);
+$('inspectStop').onclick=()=>{flushEditor();if(parsed.stopLine)window.dispatchEvent(new CustomEvent('lathe:inspect',{detail:parsed.stopLine}));};
 $('playBtn').onclick=()=>{
   flushEditor();
-  if(playing)return stop();if(!parsed.steps.length)return;
+  if(playing)return stop();if(parsed.halted&&currentStep===parsed.steps.length){$('inspectStop').click();return;}if(!parsed.steps.length)return;
   if(currentStep===parsed.steps.length){currentStep=0;redraw();}
-  playing=true;$('playBtn').textContent='❚❚ Pause';
+  inspectedLine=null;playing=true;$('playBtn').textContent='❚❚ Pause';
   playTimer=setInterval(()=>{
     if(currentStep>=parsed.steps.length)return stop();
     currentStep++;redraw(true);if(parsed.steps[currentStep-1].pause || currentStep===parsed.steps.length)stop();
@@ -194,3 +204,22 @@ plot.addEventListener('pointermove',e=>{if(!drag || drag.id!==e.pointerId)return
 for(const name of ['pointerup','pointercancel','lostpointercapture'])plot.addEventListener(name,()=>drag=null);
 plot.addEventListener('wheel',e=>{e.preventDefault();const p=screenPoint(e);if(p)zoomAt(e.deltaY<0?1.12:1/1.12,p);},{passive:false});
 input.value=sample;reparse(true);
+
+// Strict playback and separate recovery-review diagnostics are exposed to the tutor.
+window.LatheLearning = Object.freeze({
+  snapshot() {
+    return { text: parsedText, parsed, review, currentStep, stock: {...stock} };
+  },
+  flush: flushEditor,
+  loadExample(text) { input.value = text; reparse(true); },
+  goToLine(lineNumber) {
+    flushEditor();
+    const i = parsed.steps.findIndex(step => step.lineNumber === lineNumber);
+    stop();inspectedLine=lineNumber;
+    const lineHeight = parseFloat(getComputedStyle(input).lineHeight) || 20;
+    input.scrollTop = Math.max(0, (lineNumber - 5) * lineHeight);
+    lineNumbers.scrollTop = input.scrollTop;
+    updateEditorHighlight();
+    return i >= 0;
+  }
+});
