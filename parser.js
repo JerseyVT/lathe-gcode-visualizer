@@ -59,7 +59,7 @@
     let halted=false,ended=false,cutSeen=false,stopLine=null;
     const review=options.review===true;
     const markHalt=idx=>{halted=true;if(stopLine===null)stopLine=idx+1;};
-    let firstG01Seen=false,programNumberSeen=false,executableSeen=false;
+    let programNumberSeen=false,executableSeen=false;
     const seenG=new Set(), warned=new Set();
     const warn=(lineIndex,severity,message,key)=> {
       if(review && ['integer-coordinate','integer-feed'].includes(key))key+=`-${lineIndex}`;
@@ -131,8 +131,6 @@
       if(mCodes.length>1) fail('Haas permits one M code per block.');
       if('F' in map && map.F<=0) fail('Feed F must be greater than zero.');
       if('S' in map && map.S<=0) fail('Spindle speed/limit S must be greater than zero.');
-      if(codes.includes(1) && !firstG01Seen && (!('S' in map) || !('F' in map) || codes.includes(50)))
-        fail('Classroom rule: the first G01 line must include spindle speed S and feedrate F on that same line.');
       const nextUnits=codes.includes(21)?'mm':codes.includes(20)?'inch':s.units;
       const nextFeedMode=codes.includes(98)?'G98':codes.includes(99)?'G99':s.feedMode;
       const nextFeed='F' in map?map.F:s.feed;
@@ -152,8 +150,7 @@
       if(arcWords && (codes.some(g=>[4,28,50].includes(g)) || !['G2','G3'].includes(effectiveMotion))) fail('Arc or corner-rounding words require a supported G02/G03 arc.');
       if('R' in map && !hasAxis && !('I' in map||'K' in map)) fail('An R arc needs an endpoint; use I/K for a full circle.');
       if(codes.includes(28) && motionCodes.length) fail('Combine G28 with axis addresses only; explicit motion in this block is not supported.');
-      if(invalid) { markHalt(idx);if(review && codes.includes(1))firstG01Seen=true;states.push({...s,lineIndex:idx,raw});continue; }
-      if(codes.includes(1)) firstG01Seen=true;
+      if(invalid) { markHalt(idx);states.push({...s,lineIndex:idx,raw});continue; }
       if(codes.includes(20)) s.units='inch';
       if(codes.includes(21)) s.units='mm';
       const unit=s.units==='mm'?1/25.4:1;
@@ -190,6 +187,12 @@
         warn(idx,'note',"Preview home may differ from your machine's home position.",'preview-home');
       } else if(hasAxis || (['G2','G3'].includes(s.motion) && ('I' in map||'K' in map))) {
         if(!s.motion) { fail('Axis addresses have no active motion after G80.');markHalt(idx);if(review)s=before;states.push({...s,lineIndex:idx,raw});continue; }
+        // S and F are modal. Check the effective state, including this block,
+        // and still inspect arc geometry even when cutting prerequisites fail.
+        if(['G1','G2','G3'].includes(s.motion)) {
+          if(!(s.feed>0)) fail('Feed move has no programmed positive F value. Set a feed rate before or on this block.');
+          if(!s.spindleOn || !(s.spindle>0)) fail('Feed move requires a programmed running spindle (M03/M04) and positive S speed before or on this block. G50 S is only a limit.');
+        }
         let points=null;
         if(['G2','G3'].includes(s.motion)) {
           const start={x:s.x/2,z:s.z},end={x:target.x/2,z:target.z},cw=s.motion==='G2';
@@ -202,18 +205,17 @@
             else sweep=sweepFrom(center,start,end,cw);
           } else if('R' in map) { center=arcCenterFromR(start.x,start.z,end.x,end.z,map.R*unit,cw);if(center) sweep=center.sweep;else fail('Arc R cannot connect the endpoints; check diameter X and radius R.'); }
           else fail('G02/G03 arc needs R or I/K.');
-          if(invalid) { markHalt(idx);if(review)s=before;states.push({...s,lineIndex:idx,raw});continue; }
+          if(invalid) { markHalt(idx);s=before;states.push({...s,lineIndex:idx,raw});continue; }
           const radius=Math.hypot(start.x-center.x,start.z-center.z),a0=Math.atan2(start.x-center.x,start.z-center.z);
           const n=Math.max(16,Math.ceil(Math.abs(sweep)/(Math.PI/90)));
           points=Array.from({length:n+1},(_,i)=>({x:2*(center.x+radius*Math.sin(a0+sweep*i/n)),z:center.z+radius*Math.cos(a0+sweep*i/n)}));
           points[0]={x:s.x,z:s.z};points[n]={...target};
         } else if(['I','K','R'].some(k=>k in map)) {fail('I/K/R on a linear move is not supported (chamfer/corner rounding is not expanded).');markHalt(idx);if(review)s=before;states.push({...s,lineIndex:idx,raw});continue;}
+        if(invalid) { markHalt(idx);s=before;states.push({...s,lineIndex:idx,raw});continue; }
         if(![0,1,2,3].some(g=>seenG.has(g))) warn(idx,'warning','Axis motion before an explicit G00/G01/G02/G03; the preview assumes G00.','motion-default');
         const move=addMove(target,s.motion,idx,raw,{points});blockMoves.push(move);
         if(move.type!=='G0') {
           cutSeen=true;
-          if(!s.feed) warn(idx,'error','Feed move has no programmed positive F value.','missing-feed');
-          if(!s.spindleOn || !s.spindle) warn(idx,'warning','Feed move without a programmed running spindle and S value.','missing-spindle');
           if(!s.tool || ['0000','T00'].includes(s.tool)) warn(idx,'warning','Feed move without a programmed cutting tool.','missing-tool');
           if(move.start.x>=0 && move.end.x<0) {
             const factor=s.units==='mm'?25.4:1,label=s.units==='mm'?'mm':'in';

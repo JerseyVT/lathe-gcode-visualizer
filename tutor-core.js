@@ -53,10 +53,10 @@ function lineInfo(snapshot,line,parser){
  return {line,raw,step,diagnostics,keys:supported,unknown:words.filter(k=>!entries[k]),modal:move && !words.some(k=>/^G[0123]$/.test(k))&&!words.includes('G28')};
 }
 function diagnosticHint(d){const m=d.message.toLowerCase();
- if(m.includes('first g01'))return 'Compare the first explicit G01 block with your course requirement. Which two process values must appear together on that line?';
+ if(m.includes('no programmed positive f'))return 'Find the most recent positive F value before or on this feed move. Feed is modal; it need not be repeated if already set. Check the assignment and active feed mode.';
  if(m.includes('classroom feed limit'))return 'Inspect F, G98/G99 and the active unit system; compare with the classroom rule, not an assumed safe cutting value.';
  if(m.includes('chuck')||m.includes('rapid path'))return 'Compare the plotted path with the schematic stock and chuck. What real geometry and removed material are missing? Ask your instructor to verify clearance.';
- if(m.includes('spindle'))return 'Look at the spindle state, active speed mode and S values before the flagged block.';
+ if(m.includes('spindle'))return 'Check the most recent M03/M04 or M05, the active speed mode and S before or on this block. G50 S only sets a limit; it does not start the spindle.';
  if(m.includes('arc needs')||m.includes('arc r cannot')||m.includes('radii do not match'))return 'Inspect the start point, endpoint and R or I/K geometry. Confirm the intended arc from the drawing; do not guess a radius.';
  if(m.includes('decimal'))return 'Look closely at how the coordinate or feed is written. Controller integer interpretation may differ from the preview.';
  if(m.includes('cycle')||m.includes('not supported')||m.includes('not interpreted'))return 'Check whether the command requires capabilities or machine data outside this two-axis preview. Do not assume the rest of the path was simulated.';
